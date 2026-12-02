@@ -173,7 +173,11 @@ struct LedgerRow {
 #ifdef T3_FAST_TRACE_SORT
 inline void sort_trace_group(std::vector<TraceRow>& rows,size_t begin,size_t end) {
     if(end-begin<2) return;
-    auto compare=[](const TraceRow& a,const TraceRow& b) {return std::tie(a.order_id,a.agent,a.rank)<std::tie(b.order_id,b.agent,b.rank);};
+    auto compare=[](const TraceRow& a,const TraceRow& b) {
+        if(a.order_id!=b.order_id) return a.order_id<b.order_id;
+        if(a.agent!=b.agent) return a.agent<b.agent;
+        return a.rank<b.rank;
+    };
     auto first=rows.begin()+begin,last=rows.begin()+end;
     if(end-begin==2) {if(compare(first[1],first[0])) std::iter_swap(first,first+1);}
     else if(!std::is_sorted(first,last,compare)) std::sort(first,last,compare);
@@ -323,6 +327,8 @@ public:
     int stp=0;
     i64 quote_time[2]={-1,-1};
     size_t quote_index[2]={0,0};
+    size_t flush_threshold=65536;
+    void set_flush_threshold(size_t threshold) { flush_threshold=threshold; }
     Core(int count) : agents(count) {
         trace.reserve(4096); ledger.reserve(4096);
 #ifdef T3_STANDALONE
@@ -341,16 +347,16 @@ public:
     void delivered(const Msg& m) {
         ledger.push_back(LedgerRow{m.id,m.send,m.recv,m.delivery_latency(),m.parent,m.order.id,m.src,m.dst,m.kind});
         ++total_messages;
-        if(ledger_sink && __builtin_expect(ledger.size()>=65536, 0)) {
-            ledger_sink(std::move(ledger));ledger=std::vector<LedgerRow>();ledger.reserve(65536);
+        if(ledger_sink && __builtin_expect(ledger.size()>=flush_threshold, 0)) {
+            ledger_sink(std::move(ledger));ledger=std::vector<LedgerRow>();ledger.reserve(flush_threshold);
         }
     }
     bool empty() const { return queue.empty(); }
     void trace_boundary(i64 next_time) {
-        if(trace_sink && __builtin_expect(trace.size()>=65536, 0)) {
+        if(trace_sink && __builtin_expect(trace.size()>=flush_threshold, 0)) {
             if(next_time!=now) {
                 i64 count=trace.size();trace_sink(std::move(trace));trace_base+=count;
-                trace=std::vector<TraceRow>();trace.reserve(65536);
+                trace=std::vector<TraceRow>();trace.reserve(flush_threshold);
             }
         }
     }
@@ -486,6 +492,7 @@ public:
     void finish(bool finalize_types=true) {
 #ifdef T3_STANDALONE
         const char* option=std::getenv("T3SIM_FULL_SORT");
+        bool full=option&&std::strcmp(option,"1")==0;
 #ifdef T3_FAST_TRACE_SORT
         if(!trace_monotone) full=true;
 #else

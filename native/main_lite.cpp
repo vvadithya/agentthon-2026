@@ -106,14 +106,18 @@ OutJson simulate(const fs::path& config,const fs::path& out,std::optional<uint32
     simdjson::padded_string json_data=simdjson::padded_string::load(config.string());
     JsonView scenario(parser.parse(json_data).value());
     Simulation simulation(scenario,seed,concurrent);
-    fs::path parent=out.parent_path();if(parent.empty()) parent=".";if(!fs::exists(parent)) fs::create_directories(parent);
+    fs::path parent=out.parent_path();if(parent.empty()) parent=".";
+    std::error_code ec;fs::create_directories(parent,ec);
     std::string scenario_id=scenario.at("scenario_id").get<std::string>();
     uint32_t actual_seed=seed.value_or(scenario.at("seed").get<uint32_t>());
     long double expected_trace=0;
     for(size_t i=1;i<simulation.c.agents.size();++i) {const auto& a=simulation.c.agents[i];expected_trace+=(1+static_cast<long double>(simulation.c.close-simulation.c.open)/a.interval)*(a.type==2?8*a.depth:6);}
     std::string trace_mode=env("T3SIM_STREAM_TRACE","auto");
-    if(concurrent&&(trace_mode=="1"||(trace_mode=="auto"&&expected_trace>=65536))) {
+    const i64 STREAM_THRESHOLD = 65536;
+    bool should_stream = concurrent && (trace_mode=="1" || (trace_mode=="auto" && expected_trace>=STREAM_THRESHOLD));
+    if(should_stream) {
         LedgerStream messages(parent/"message_trace.parquet",false);TraceStream trace(out,false);
+        simulation.c.set_flush_threshold(65536);
         simulation.c.ledger_sink=[&](std::vector<LedgerRow>&& rows){messages.submit(std::move(rows));};
         simulation.c.trace_sink=[&](std::vector<TraceRow>&& rows){trace.submit(std::move(rows));};
         std::vector<LedgerRow>().swap(simulation.c.ledger);simulation.c.ledger.reserve(65536);
@@ -129,8 +133,10 @@ OutJson simulate(const fs::path& config,const fs::path& out,std::optional<uint32
             {"output_write_sec",output_sec},{"trace_encoding_sec",th.second},{"ledger_encoding_sec",mh.second},{"streamed_trace",true}};
         write_json(parent/"events.json",result);return result;
     }
-    if(concurrent&&env("T3SIM_STREAM_LEDGER","0")=="1"&&expected_trace>=65536) {
-        LedgerStream messages(parent/"message_trace.parquet",false);simulation.c.ledger_sink=[&](std::vector<LedgerRow>&& rows){messages.submit(std::move(rows));};
+    if(concurrent&&env("T3SIM_STREAM_LEDGER","0")=="1"&&expected_trace>=STREAM_THRESHOLD) {
+        LedgerStream messages(parent/"message_trace.parquet",false);
+        simulation.c.set_flush_threshold(65536);
+        simulation.c.ledger_sink=[&](std::vector<LedgerRow>&& rows){messages.submit(std::move(rows));};
         std::vector<LedgerRow>().swap(simulation.c.ledger);simulation.c.ledger.reserve(65536);
         double config_sec=seconds(start);Time phase=Clock::now();simulation.run();simulation.stop_latency();double loop_sec=seconds(phase);
         simulation.c.ledger_sink={};messages.submit(std::move(simulation.c.ledger));
@@ -166,7 +172,9 @@ int cpu_budget() {
 OutJson batch(const fs::path& input,const fs::path& output,int workers,Time start) {
     std::vector<fs::path> paths;for(const auto& file:fs::directory_iterator(input)) if(file.is_regular_file()&&file.path().extension()==".json") paths.push_back(file.path());
     std::sort(paths.begin(),paths.end());if(paths.empty()) throw std::invalid_argument("no scenario JSON files");
-    for(const auto& p:paths) fs::create_directories(output / p.stem());
+    std::error_code ec;
+    fs::create_directories(output,ec);
+    for(const auto& p:paths) fs::create_directories(output / p.stem(),ec);
     workers=std::min({workers,cpu_budget(),int(paths.size())});std::vector<OutJson> results(paths.size());std::atomic<size_t> next{0};std::mutex mutex;std::exception_ptr failure;
     auto work=[&]() {
         try {while(true) {size_t i=next.fetch_add(1);if(i>=paths.size()) break;results[i]=simulate(paths[i],output/paths[i].stem()/"trace.parquet",{},{},workers==1);}}
@@ -175,7 +183,7 @@ OutJson batch(const fs::path& input,const fs::path& output,int workers,Time star
     std::vector<std::thread> threads;for(int i=1;i<workers;++i) threads.emplace_back(work);work();for(auto& thread:threads) thread.join();if(failure) std::rethrow_exception(failure);
     i64 total=0;OutJson per=OutJson::array();for(size_t i=0;i<paths.size();++i) {total+=results[i]["n_events"].get<i64>();per.push_back({{"sub",paths[i].stem().string()},{"n_events",results[i]["n_events"]},{"trace_sha256",results[i]["trace_sha256"]}});}
     double elapsed=seconds(start);OutJson result={{"n_scenarios",paths.size()},{"total_events",total},{"wall_clock_sec",elapsed},{"events_per_sec",total/elapsed},
-        {"peak_memory_bytes",peak_memory()},{"gpu_seconds",0.},{"per_scenario",per}};fs::create_directories(output);write_json(output/"batch_events.json",result);return result;
+        {"peak_memory_bytes",peak_memory()},{"gpu_seconds",0.},{"per_scenario",per}};write_json(output/"batch_events.json",result);return result;
 }
 void random_test(const fs::path& config,const fs::path& out) {
     OutJson j=read_json(config);Random rng(j.at("seed").get<uint32_t>());std::ofstream file(out,std::ios::binary);
@@ -189,7 +197,7 @@ int main(int argc,char** argv) {
     Time start=Clock::now();
     try {
         if(argc<2||std::string(argv[1])=="--help") {
-            std::cout<<"Agenthon T3 native simulator v12\nsimulate --config FILE --out FILE [--seed N]\nsimulate-batch --batch-dir DIR --out-dir DIR [--workers 1..4]\n";
+            std::cout<<"Agenthon T3 native simulator v13\nsimulate --config FILE --out FILE [--seed N]\nsimulate-batch --batch-dir DIR --out-dir DIR [--workers 1..4]\n";
             return 0;
         }
         int arg_offset = 2;
@@ -201,26 +209,38 @@ int main(int argc,char** argv) {
                 arg_offset = 1;
             }
         }
-        std::map<std::string,std::string> args;
+        const char* config_path=nullptr;
+        const char* out_path=nullptr;
+        const char* batch_dir=nullptr;
+        const char* out_dir=nullptr;
+        int workers=4;
+        std::optional<uint32_t> seed;
         for(int i=arg_offset;i<argc;i+=2) {
             if(i+1>=argc) throw std::invalid_argument("missing option value");
-            args[argv[i]]=argv[i+1];
+            std::string_view opt=argv[i];
+            const char* val=argv[i+1];
+            if(opt=="--config") config_path=val;
+            else if(opt=="--out") out_path=val;
+            else if(opt=="--batch-dir") batch_dir=val;
+            else if(opt=="--out-dir") out_dir=val;
+            else if(opt=="--workers") workers=std::stoi(val);
+            else if(opt=="--seed") {
+                auto v=std::stoll(val);
+                if(v<0||uint64_t(v)>UINT32_MAX) throw std::invalid_argument("seed must be 0..4294967295");
+                seed=uint32_t(v);
+            }
         }
         OutJson result;
         if(command=="simulate") {
-            std::optional<uint32_t> seed;
-            if(args.count("--seed")) {
-                auto value=std::stoll(args.at("--seed"));
-                if(value<0||uint64_t(value)>UINT32_MAX) throw std::invalid_argument("seed must be 0..4294967295");
-                seed=uint32_t(value);
-            }
-            result=simulate(args.at("--config"),args.at("--out"),seed,start);
+            if(!config_path||!out_path) throw std::invalid_argument("missing --config or --out");
+            result=simulate(config_path,out_path,seed,start);
         } else if(command=="simulate-batch") {
-            int workers=args.count("--workers")?std::stoi(args.at("--workers")):4;
+            if(!batch_dir||!out_dir) throw std::invalid_argument("missing --batch-dir or --out-dir");
             if(workers<1||workers>4) throw std::invalid_argument("workers must be 1..4");
-            result=batch(args.at("--batch-dir"),args.at("--out-dir"),workers,start);
+            result=batch(batch_dir,out_dir,workers,start);
         } else if(command=="random-test") {
-            random_test(args.at("--config"),args.at("--out"));
+            if(!config_path||!out_path) throw std::invalid_argument("missing --config or --out");
+            random_test(config_path,out_path);
             return 0;
         } else if(command=="python" || command=="sh" || command=="bash") {
             execvp(argv[1], argv + 1);

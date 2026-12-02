@@ -11,6 +11,7 @@
 #include <mutex>
 #include <condition_variable>
 #include <deque>
+#include <atomic>
 #ifdef T3_FAST_SNAPPY
 namespace snappy_fast {void RawCompress(const char*,size_t,char*,size_t*);}
 #endif
@@ -24,6 +25,52 @@ void cached_snappy_fast(const char*,size_t,char*,size_t*);
 // data pages v1, compact-protocol footer, and pandas nullable-integer metadata.
 // No Arrow tables, object conversion, reflection, or general nested schemas.
 namespace litepq {
+class ParquetThreadPool {
+    std::vector<std::thread> workers;
+    std::deque<std::function<void()>> tasks;
+    std::mutex queue_mutex;
+    std::condition_variable cv;
+    std::atomic<bool> stop{false};
+public:
+    static ParquetThreadPool& instance() {
+        static ParquetThreadPool pool(2);
+        return pool;
+    }
+    explicit ParquetThreadPool(size_t threads) {
+        for(size_t i=0;i<threads;++i) {
+            workers.emplace_back([this]() {
+                while(true) {
+                    std::function<void()> task;
+                    {
+                        std::unique_lock<std::mutex> lock(queue_mutex);
+                        cv.wait(lock,[this]{return stop||!tasks.empty();});
+                        if(stop&&tasks.empty()) return;
+                        task=std::move(tasks.front());
+                        tasks.pop_front();
+                    }
+                    task();
+                }
+            });
+        }
+    }
+    ~ParquetThreadPool() {
+        stop=true;
+        cv.notify_all();
+        for(auto& w:workers) if(w.joinable()) w.join();
+    }
+    template<class F> auto submit(F&& f) -> std::future<decltype(f())> {
+        using return_type=decltype(f());
+        auto task=std::make_shared<std::packaged_task<return_type()>>(std::forward<F>(f));
+        std::future<return_type> res=task->get_future();
+        {
+            std::lock_guard<std::mutex> lock(queue_mutex);
+            tasks.emplace_back([task](){(*task)();});
+        }
+        cv.notify_one();
+        return res;
+    }
+};
+
 template<class T> struct UninitializedAllocator:std::allocator<T> {
     using value_type=T;
     template<class U> struct rebind {using other=UninitializedAllocator<U>;};
@@ -58,11 +105,15 @@ Compress compressor() {
     return snappy::RawCompress;
 }
 using Bytes=Buffer<uint8_t>;
-void varint(Bytes& out,uint64_t value) {
+inline __attribute__((always_inline)) void varint(Bytes& out,uint64_t value) {
+    if(__builtin_expect(value<128, 1)) {out.push_back(uint8_t(value));return;}
     while(value>=128) {out.push_back(uint8_t(value)|128);value>>=7;}out.push_back(uint8_t(value));
 }
-uint64_t zigzag(int64_t value) {return (uint64_t(value)<<1)^uint64_t(value>>63);}
-void little32(Bytes& out,uint32_t value) {for(int i=0;i<4;++i) out.push_back(uint8_t(value>>(8*i)));}
+inline __attribute__((always_inline)) uint64_t zigzag(int64_t value) {return (uint64_t(value)<<1)^uint64_t(value>>63);}
+inline __attribute__((always_inline)) void little32(Bytes& out,uint32_t value) {
+    size_t offset=out.size();out.resize(offset+4);
+    std::memcpy(out.data()+offset,&value,4);
+}
 struct Compact {
     Bytes& bytes;int last=0;
     void field(int id,int type) {
@@ -85,7 +136,7 @@ struct Output {
 #else
     std::unique_ptr<EVP_MD_CTX,decltype(&EVP_MD_CTX_free)> hash{EVP_MD_CTX_new(),EVP_MD_CTX_free};
 #endif
-    explicit Output(const fs::path& path):buffering(1048576) {
+    explicit Output(const fs::path& path):buffering(262144) {
         file=std::fopen(path.c_str(),"wb");if(!file) throw std::runtime_error("cannot open "+path.string());
         std::setvbuf(file,buffering.data(),_IOFBF,buffering.size());
 #ifdef T3_DIRECT_HASH
@@ -312,40 +363,56 @@ class Writer {
         ColumnPayload cp{Chunk{field.physical,5,n},{}};
 #ifdef T3_IMPLICIT_SEQUENCE
         if(field.name=="seq"&&!plain_numeric) {
-            Bytes levels;varint(levels,uint64_t(n)*2);levels.push_back(1);
-            Bytes raw;raw.reserve(size_t(n/128*5+32));little32(raw,levels.size());raw.insert(raw.end(),levels.begin(),levels.end());
-            varint(raw,128);varint(raw,4);varint(raw,n);varint(raw,zigzag(get(first)));
-            for(int64_t i=1;i<n;i+=128) {varint(raw,2);raw.insert(raw.end(),4,0);}
-            cp.chunk.encoding=5;page_into(cp,raw,int(n),false,scratch);return cp;
+            thread_local Bytes tl_seq_levels;
+            thread_local Bytes tl_seq_raw;
+            tl_seq_levels.clear();
+            varint(tl_seq_levels,uint64_t(n)*2);tl_seq_levels.push_back(1);
+            tl_seq_raw.clear();
+            tl_seq_raw.reserve(size_t(n/128*5+32));little32(tl_seq_raw,tl_seq_levels.size());tl_seq_raw.insert(tl_seq_raw.end(),tl_seq_levels.begin(),tl_seq_levels.end());
+            varint(tl_seq_raw,128);varint(tl_seq_raw,4);varint(tl_seq_raw,n);varint(tl_seq_raw,zigzag(get(first)));
+            for(int64_t i=1;i<n;i+=128) {varint(tl_seq_raw,2);tl_seq_raw.insert(tl_seq_raw.end(),4,0);}
+            cp.chunk.encoding=5;page_into(cp,tl_seq_raw,int(n),false,scratch);return cp;
         }
 #endif
+        thread_local Buffer<T> tl_values;
+        thread_local Bytes tl_levels;
+        thread_local Bytes tl_raw;
         if(field.nullable) {
-            Buffer<T> values;values.resize(n);size_t valid=0;Bytes levels;
-            varint(levels,uint64_t((n+7)/8)*2+1);size_t prefix=levels.size();levels.resize(prefix+size_t((n+7)/8),0);
+            tl_values.resize(n);size_t valid=0;
+            tl_levels.clear();
+            varint(tl_levels,uint64_t((n+7)/8)*2+1);size_t prefix=tl_levels.size();tl_levels.resize(prefix+size_t((n+7)/8),0);
             for(int64_t i=0;i<n;++i) {T value=T(get(first+i));if(value>=0) {
-                values[valid++]=value;
-                levels[prefix+size_t(i/8)]|=uint8_t(1<<(i%8));}}
-            values.resize(valid);
-            Bytes raw;little32(raw,levels.size());raw.insert(raw.end(),levels.begin(),levels.end());
-            cp.chunk.encoding=5;delta_into<T>(raw,values);
-            page_into(cp,raw,int(n),false,scratch);return cp;
+                tl_values[valid++]=value;
+                tl_levels[prefix+size_t(i/8)]|=uint8_t(1<<(i%8));}}
+            tl_values.resize(valid);
+            tl_raw.clear();
+            little32(tl_raw,tl_levels.size());tl_raw.insert(tl_raw.end(),tl_levels.begin(),tl_levels.end());
+            cp.chunk.encoding=5;delta_into<T>(tl_raw,tl_values);
+            page_into(cp,tl_raw,int(n),false,scratch);return cp;
         } else {
-            Buffer<T> values;values.resize(n);
-            for(int64_t i=0;i<n;++i) values[i]=T(get(first+i));
-            Bytes levels;varint(levels,uint64_t(n)*2);levels.push_back(1);
-            Bytes raw;little32(raw,levels.size());raw.insert(raw.end(),levels.begin(),levels.end());
-            cp.chunk.encoding=5;delta_into<T>(raw,values);
-            page_into(cp,raw,int(n),false,scratch);return cp;
+            tl_values.resize(n);
+            for(int64_t i=0;i<n;++i) tl_values[i]=T(get(first+i));
+            tl_levels.clear();
+            varint(tl_levels,uint64_t(n)*2);tl_levels.push_back(1);
+            tl_raw.clear();
+            little32(tl_raw,tl_levels.size());tl_raw.insert(tl_raw.end(),tl_levels.begin(),tl_levels.end());
+            cp.chunk.encoding=5;delta_into<T>(tl_raw,tl_values);
+            page_into(cp,tl_raw,int(n),false,scratch);return cp;
         }
     }
 
     template<class F> ColumnPayload encode_strings(const Field& field,int64_t first,int64_t n,F get,Buffer<char>& scratch) {
         ColumnPayload cp{Chunk{field.physical,8,n},{}};
         page_into(cp,field.dict_bytes,field.labels.size(),true,scratch);cp.chunk.encoding=8;
-        Bytes levels;varint(levels,uint64_t(n)*2);levels.push_back(1);Bytes raw;little32(raw,levels.size());raw.insert(raw.end(),levels.begin(),levels.end());
+        thread_local Bytes tl_str_levels;
+        thread_local Bytes tl_str_raw;
+        tl_str_levels.clear();
+        varint(tl_str_levels,uint64_t(n)*2);tl_str_levels.push_back(1);
+        tl_str_raw.clear();
+        little32(tl_str_raw,tl_str_levels.size());tl_str_raw.insert(tl_str_raw.end(),tl_str_levels.begin(),tl_str_levels.end());
         int width=std::max(1,bit_width(field.labels.size()-1));
-        dictionary_indices_into(raw,n,width,[&](int64_t i){return get(first+i);});
-        page_into(cp,raw,int(n),false,scratch);return cp;
+        dictionary_indices_into(tl_str_raw,n,width,[&](int64_t i){return get(first+i);});
+        page_into(cp,tl_str_raw,int(n),false,scratch);return cp;
     }
 
     void write_payload(Group& group,ColumnPayload&& cp) {
@@ -367,7 +434,7 @@ public:
 
     template<class F> void append(int64_t n,F get) {
         if(n<=0) return;Group group{n};group.columns.reserve(fields.size());
-        Buffer<char> scratch;
+        thread_local Buffer<char> scratch;
         for(size_t col=0;col<fields.size();++col) {
             const auto& field=fields[col];auto value=[&](int64_t i){return get(col,i);};
             ColumnPayload cp;
@@ -383,7 +450,7 @@ public:
         if(n<=0) return;Group group{n};group.columns.reserve(10);
         std::vector<ColumnPayload> cols(10);
         auto encode_cols=[&](int start_c,int end_c) {
-            Buffer<char> scratch;
+            thread_local Buffer<char> scratch;
             for(int c=start_c;c<end_c;++c) {
                 switch(c) {
                     case 0: cols[0]=encode_numeric<int64_t>(fields[0],0,n,[&](int64_t i){return first+i;},scratch);break;
@@ -399,10 +466,10 @@ public:
                 }
             }
         };
-        if(parallel&&n>=2048) {
-            auto f1=std::async(std::launch::async,[&](){encode_cols(3,6);});
-            auto f2=std::async(std::launch::async,[&](){encode_cols(6,8);});
-            auto f3=std::async(std::launch::async,[&](){encode_cols(8,10);});
+        if(parallel&&n>=32768) {
+            auto f1=ParquetThreadPool::instance().submit([&](){encode_cols(3,6);});
+            auto f2=ParquetThreadPool::instance().submit([&](){encode_cols(6,8);});
+            auto f3=ParquetThreadPool::instance().submit([&](){encode_cols(8,10);});
             encode_cols(0,3);
             f1.get();f2.get();f3.get();
         } else {
@@ -428,7 +495,7 @@ public:
         std::vector<ColumnPayload> cols(7);
         cols[2].chunk=Chunk{fields[2].physical,8,n};
         auto encode_trace_cols=[&](int start_c,int end_c) {
-            Buffer<char> scratch;
+            thread_local Buffer<char> scratch;
             for(int c=start_c;c<end_c;++c) {
                 switch(c) {
                     case 0: cols[0]=encode_numeric<int64_t>(fields[0],0,n,[&](int64_t i){return trace[first+i].time;},scratch);break;
@@ -440,9 +507,9 @@ public:
                 }
             }
         };
-        if(parallel&&n>=2048) {
-            auto f1=std::async(std::launch::async,[&](){encode_trace_cols(3,5);});
-            auto f2=std::async(std::launch::async,[&](){encode_trace_cols(5,7);});
+        if(parallel&&n>=32768) {
+            auto f1=ParquetThreadPool::instance().submit([&](){encode_trace_cols(3,5);});
+            auto f2=ParquetThreadPool::instance().submit([&](){encode_trace_cols(5,7);});
             encode_trace_cols(0,2);
             f1.get();f2.get();
         } else {
