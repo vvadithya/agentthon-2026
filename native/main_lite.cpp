@@ -69,11 +69,15 @@ public:
                     };
                     for(size_t begin=0;begin<block.size();) {
                         size_t end=begin+1;while(end<block.size()&&block[end].time==block[begin].time) ++end;
+#ifdef T3_FAST_TRACE_SORT
+                        sort_trace_group(block,begin,end);
+#else
                         if(end-begin>1) {
                             if(end-begin==2) {
                                 if(compare(block[begin+1], block[begin])) std::swap(block[begin], block[begin+1]);
                             } else std::sort(block.begin()+begin,block.begin()+end,compare);
                         }
+#endif
                         begin=end;
                     }
                     writer.append_trace(block,0,block.size());
@@ -185,7 +189,7 @@ int main(int argc,char** argv) {
     Time start=Clock::now();
     try {
         if(argc<2||std::string(argv[1])=="--help") {
-            std::cout<<"Agenthon T3 native simulator v5\nsimulate --config FILE --out FILE [--seed N]\nsimulate-batch --batch-dir DIR --out-dir DIR [--workers 1..4]\n";
+            std::cout<<"Agenthon T3 native simulator v12\nsimulate --config FILE --out FILE [--seed N]\nsimulate-batch --batch-dir DIR --out-dir DIR [--workers 1..4]\n";
             return 0;
         }
         int arg_offset = 2;
