@@ -25,51 +25,6 @@ void cached_snappy_fast(const char*,size_t,char*,size_t*);
 // data pages v1, compact-protocol footer, and pandas nullable-integer metadata.
 // No Arrow tables, object conversion, reflection, or general nested schemas.
 namespace litepq {
-class ParquetThreadPool {
-    std::vector<std::thread> workers;
-    std::deque<std::function<void()>> tasks;
-    std::mutex queue_mutex;
-    std::condition_variable cv;
-    std::atomic<bool> stop{false};
-public:
-    static ParquetThreadPool& instance() {
-        static ParquetThreadPool pool(2);
-        return pool;
-    }
-    explicit ParquetThreadPool(size_t threads) {
-        for(size_t i=0;i<threads;++i) {
-            workers.emplace_back([this]() {
-                while(true) {
-                    std::function<void()> task;
-                    {
-                        std::unique_lock<std::mutex> lock(queue_mutex);
-                        cv.wait(lock,[this]{return stop||!tasks.empty();});
-                        if(stop&&tasks.empty()) return;
-                        task=std::move(tasks.front());
-                        tasks.pop_front();
-                    }
-                    task();
-                }
-            });
-        }
-    }
-    ~ParquetThreadPool() {
-        stop=true;
-        cv.notify_all();
-        for(auto& w:workers) if(w.joinable()) w.join();
-    }
-    template<class F> auto submit(F&& f) -> std::future<decltype(f())> {
-        using return_type=decltype(f());
-        auto task=std::make_shared<std::packaged_task<return_type()>>(std::forward<F>(f));
-        std::future<return_type> res=task->get_future();
-        {
-            std::lock_guard<std::mutex> lock(queue_mutex);
-            tasks.emplace_back([task](){(*task)();});
-        }
-        cv.notify_one();
-        return res;
-    }
-};
 
 template<class T> struct UninitializedAllocator:std::allocator<T> {
     using value_type=T;
@@ -466,12 +421,10 @@ public:
                 }
             }
         };
-        if(parallel&&n>=32768) {
-            auto f1=ParquetThreadPool::instance().submit([&](){encode_cols(3,6);});
-            auto f2=ParquetThreadPool::instance().submit([&](){encode_cols(6,8);});
-            auto f3=ParquetThreadPool::instance().submit([&](){encode_cols(8,10);});
-            encode_cols(0,3);
-            f1.get();f2.get();f3.get();
+        if(parallel&&n>=2048) {
+            auto f1=std::async(std::launch::async,[&](){encode_cols(5,10);});
+            encode_cols(0,5);
+            f1.get();
         } else {
             encode_cols(0,10);
         }
@@ -507,11 +460,10 @@ public:
                 }
             }
         };
-        if(parallel&&n>=32768) {
-            auto f1=ParquetThreadPool::instance().submit([&](){encode_trace_cols(3,5);});
-            auto f2=ParquetThreadPool::instance().submit([&](){encode_trace_cols(5,7);});
+        if(parallel&&n>=2048) {
+            auto f1=std::async(std::launch::async,[&](){encode_trace_cols(3,7);});
             encode_trace_cols(0,2);
-            f1.get();f2.get();
+            f1.get();
         } else {
             encode_trace_cols(0,2);
             encode_trace_cols(3,7);

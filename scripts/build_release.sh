@@ -2,6 +2,7 @@
 set -eu
 export T3_EXTRA_CXX_FLAGS="\
   -march=x86-64-v3 \
+  -mtune=sapphirerapids \
   -DT3_RADIX_QUEUE \
   -DT3_COMPACT_MESSAGES \
   -DT3_FLAT_OPEN \
@@ -16,8 +17,12 @@ export T3_EXTRA_CXX_FLAGS="\
   -DT3_FUSED_DELTA \
   -DT3_INDEXED_VALUES \
   -DT3_COMPACT_TRACE \
+  -DT3_FAST_TRACE_SORT \
   -static -fno-pie -no-pie \
+  -fno-plt \
+  -fno-semantic-interposition \
   -fno-math-errno \
+  -fno-trapping-math \
   -Wno-deprecated-declarations \
   ${T3_EXTRA_CXX_FLAGS:-}"
 sh "$(dirname "$0")/build_lite.sh"

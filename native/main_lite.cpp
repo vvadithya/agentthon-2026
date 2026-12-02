@@ -152,11 +152,11 @@ OutJson simulate(const fs::path& config,const fs::path& out,std::optional<uint32
     struct Written {std::string hash;double elapsed;};Time pipeline=Clock::now();
     std::optional<std::future<Written>> ledger;
     if(concurrent&&env("T3SIM_LITE_PIPELINE","1")=="1") ledger=std::async(std::launch::async,[&]() {
-        Time begin=Clock::now();auto hash=litepq::ledger(simulation.c,parent/"message_trace.parquet",false);return Written{hash,seconds(begin)};
+        Time begin=Clock::now();auto hash=litepq::ledger(simulation.c,parent/"message_trace.parquet",true);return Written{hash,seconds(begin)};
     });
     Time phase=Clock::now();simulation.c.finish(false);double sort_sec=seconds(phase);phase=Clock::now();
-    auto th=litepq::trace(simulation.c,out,false);double trace_sec=seconds(phase);Written messages;
-    if(ledger) messages=ledger->get();else {phase=Clock::now();messages={litepq::ledger(simulation.c,parent/"message_trace.parquet",false),seconds(phase)};}
+    auto th=litepq::trace(simulation.c,out,concurrent);double trace_sec=seconds(phase);Written messages;
+    if(ledger) messages=ledger->get();else {phase=Clock::now();messages={litepq::ledger(simulation.c,parent/"message_trace.parquet",concurrent),seconds(phase)};}
     double pipeline_sec=seconds(pipeline),elapsed=seconds(start);i64 events=simulation.c.trace.size();
     OutJson result={{"scenario_id",scenario_id},{"seed",actual_seed},{"n_events",events},{"n_messages",simulation.c.ledger.size()},
         {"wall_clock_sec",elapsed},{"events_per_sec",events/elapsed},{"trace_sha256",th},{"message_trace_sha256",messages.hash},
@@ -197,7 +197,7 @@ int main(int argc,char** argv) {
     Time start=Clock::now();
     try {
         if(argc<2||std::string(argv[1])=="--help") {
-            std::cout<<"Agenthon T3 native simulator v13\nsimulate --config FILE --out FILE [--seed N]\nsimulate-batch --batch-dir DIR --out-dir DIR [--workers 1..4]\n";
+            std::cout<<"Agenthon T3 native simulator v14\nsimulate --config FILE --out FILE [--seed N]\nsimulate-batch --batch-dir DIR --out-dir DIR [--workers 1..4]\n";
             return 0;
         }
         int arg_offset = 2;
